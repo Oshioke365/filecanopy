@@ -1,26 +1,20 @@
 # See https://help.github.com/articles/ignoring-files/ for more about ignoring files.
 
-# dependencies
+# Dependencies
 /node_modules
 /.pnp
-.pnp.*
-.yarn/*
-!.yarn/patches
-!.yarn/plugins
-!.yarn/releases
-!.yarn/versions
+.pnp.js
+.pnp.cjs
 
-# testing
+# Testing
 /coverage
 
-# next.js
+# Next.js
 /.next/
 /out/
+/build/
 
-# production
-/build
-
-# misc
+# Miscellaneous
 .DS_Store
 *.pem
 
@@ -28,18 +22,40 @@
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
-.pnpm-debug.log*
+pnpm-debug.log*
 
-# vercel
+# Local Environment Variables
+.env
+.env*.local
+
+# Turborepo
+.turbo
+
+# Bun
+.bun
+# bun-framework-next
+.next
+
+# Vercel
 .vercel
 
-# typescript
+# Log files
+*.log
+logs
+*.log.[0-9]
+
+# PID files
+*.pid
+*.pid.lock
+
+# Report files
+*.report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
+
+# Heapdump files
+*.heapsnapshot
+*.heapdump
+
+# Temporary files
 *.tsbuildinfo
-next-env.d.ts
-
-.genkit/*
-.env*
-
-# firebase
-firebase-debug.log
-firestore-debug.log
+.temp
+.tmp
