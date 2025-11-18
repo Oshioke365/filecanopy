@@ -1,0 +1,123 @@
+{
+  "entities": {
+    "FileMetadata": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "FileMetadata",
+      "type": "object",
+      "description": "Stores metadata about a file uploaded to the system.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier for the file metadata entry."
+        },
+        "userId": {
+          "type": "string",
+          "description": "Reference to the User who uploaded the file. (Relationship: User 1:N FileMetadata)"
+        },
+        "fileName": {
+          "type": "string",
+          "description": "The original name of the file."
+        },
+        "fileSize": {
+          "type": "number",
+          "description": "The size of the file in bytes."
+        },
+        "contentType": {
+          "type": "string",
+          "description": "The MIME type of the file (e.g., image/jpeg, application/pdf)."
+        },
+        "uploadDate": {
+          "type": "string",
+          "description": "The date and time when the file was uploaded.",
+          "format": "date-time"
+        },
+        "storagePath": {
+          "type": "string",
+          "description": "The path to the file in the cloud storage system."
+        }
+      },
+      "required": [
+        "id",
+        "userId",
+        "fileName",
+        "fileSize",
+        "contentType",
+        "uploadDate",
+        "storagePath"
+      ]
+    },
+    "User": {
+      "$schema": "http://json-schema.org/draft-07/schema#",
+      "title": "User",
+      "type": "object",
+      "description": "Stores information about a user of the system.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Unique identifier for the user."
+        },
+        "email": {
+          "type": "string",
+          "description": "The user's email address.",
+          "format": "email"
+        },
+        "userName": {
+          "type": "string",
+          "description": "The user's username."
+        }
+      },
+      "required": [
+        "id",
+        "email",
+        "userName"
+      ]
+    }
+  },
+  "auth": {
+    "providers": [
+      "password",
+      "anonymous"
+    ]
+  },
+  "firestore": {
+    "structure": [
+      {
+        "path": "/users/{userId}",
+        "definition": {
+          "entityName": "User",
+          "schema": {
+            "$ref": "#/backend/entities/User"
+          },
+          "description": "Stores user profile information. The `userId` parameter corresponds to the Firebase Authentication UID.",
+          "params": [
+            {
+              "name": "userId",
+              "description": "The unique identifier for the user, matching their Firebase Auth UID."
+            }
+          ]
+        }
+      },
+      {
+        "path": "/users/{userId}/files/{fileId}",
+        "definition": {
+          "entityName": "FileMetadata",
+          "schema": {
+            "$ref": "#/backend/entities/FileMetadata"
+          },
+          "description": "Stores metadata for files uploaded by a user. The `userId` path parameter ensures only the authenticated user can access their own files. Includes `userId` from authentication to ensure file ownership. This is redundant, but safe.",
+          "params": [
+            {
+              "name": "userId",
+              "description": "The unique identifier of the user who owns the file."
+            },
+            {
+              "name": "fileId",
+              "description": "The unique identifier of the file metadata."
+            }
+          ]
+        }
+      }
+    ],
+    "reasoning": "The Firestore structure is designed to ensure secure and scalable file management for the FileZen application. It prioritizes authorization independence and simplifies security rules using denormalization and structural segregation.\n\n**Authorization Independence:**\n\n*   Files are stored under the `/users/{userId}/files/{fileId}` path. This structure inherently ties each file to its owner (the user who uploaded it). This path-based ownership eliminates the need for `get()` calls in security rules to verify ownership, as it's directly encoded in the document path.\n\n**Structural Segregation:**\n\n*   All files within the `/users/{userId}/files` collection share the same security requirements: only the owning user can access them. This homogeneity simplifies the rules and prevents mixing data with different access control needs.\n\n**Access Modeling:**\n\n*   The application implements Path-Based ownership. All files are stored under a path that contains the userId `users/{userId}/files/{fileId}`. This guarantees that only the user identified by `userId` can access the specific document. If any collaborative features are added in the future, consider incorporating the membership model.\n\n**QAPs (Rules are not Filters):**\n\n*   The structure supports secure `list` operations. Because each user's files are stored in their own subcollection (`/users/{userId}/files`), listing files only requires checking `request.auth.uid == userId`. This prevents unauthorized listing of other users' files.\n\n**Invariants:**\n\n*   The structure inherently supports the integrity of ownership. The `userId` field in the `FileMetadata` document is redundant as it is already specified within the path structure. However, if other users are ever granted access to the file, the members map must be implemented in this document to maintain authorization independence."
+  }
+}
