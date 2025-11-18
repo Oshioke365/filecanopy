@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo, useRef } from "react";
+import React, { useState, useMemo, useRef, useEffect } from "react";
 import { format } from "date-fns";
 import {
   UploadCloud,
@@ -17,6 +17,20 @@ import {
   ChevronUp,
   ChevronDown
 } from "lucide-react";
+import {
+  ref,
+  uploadBytesResumable,
+  getDownloadURL,
+  deleteObject,
+  getStorage,
+} from "firebase/storage";
+import {
+  collection,
+  query,
+  where,
+  doc,
+  serverTimestamp,
+} from "firebase/firestore";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -54,6 +68,16 @@ import {
 } from "@/components/ui/alert-dialog";
 import { useToast } from "@/hooks/use-toast";
 import { cn } from "@/lib/utils";
+import {
+  useFirestore,
+  useAuth,
+  useUser,
+  initiateAnonymousSignIn,
+  useCollection,
+  addDocumentNonBlocking,
+  deleteDocumentNonBlocking,
+  useMemoFirebase,
+} from "@/firebase";
 
 type FileType = "image" | "document" | "video" | "audio" | "other";
 
@@ -62,23 +86,16 @@ type File = {
   name: string;
   type: FileType;
   size: number;
-  modified: Date;
+  modified: any;
   uploading?: boolean;
   progress?: number;
+  storagePath: string;
 };
 
 type SortConfig = {
   key: keyof File | null;
   direction: 'ascending' | 'descending';
 };
-
-const initialFiles: File[] = [
-  { id: '1', name: 'Annual-Report-2023.pdf', type: 'document', size: 1258291, modified: new Date('2023-10-26T14:48:00.000Z') },
-  { id: '2', name: 'Company-Logo-Final.png', type: 'image', size: 512345, modified: new Date('2023-10-25T09:15:00.000Z') },
-  { id: '3', name: 'Product-Demo.mp4', type: 'video', size: 123456789, modified: new Date('2023-10-24T16:30:00.000Z') },
-  { id: '4', name: 'Website-Mockup.fig', type: 'other', size: 3456789, modified: new Date('2023-10-22T11:00:00.000Z') },
-  { id: '5', name: 'Ad-Campaign-Jingle.mp3', type: 'audio', size: 876543, modified: new Date('2023-10-20T18:00:00.000Z') },
-];
 
 function formatBytes(bytes: number, decimals = 2) {
   if (bytes === 0) return "0 Bytes";
@@ -89,12 +106,16 @@ function formatBytes(bytes: number, decimals = 2) {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + " " + sizes[i];
 }
 
-const getFileType = (mimeType: string): FileType => {
-  if (mimeType.startsWith("image/")) return "image";
-  if (mimeType.startsWith("video/")) return "video";
-  if (mimeType.startsWith("audio/")) return "audio";
+const getFileType = (fileNameOrMimeType: string): FileType => {
+  const mimeType = fileNameOrMimeType.includes('/') ? fileNameOrMimeType : '';
+  const fileExtension = fileNameOrMimeType.split('.').pop()?.toLowerCase() || '';
+
+  if (mimeType.startsWith("image/") || ['png', 'jpg', 'jpeg', 'gif', 'webp'].includes(fileExtension)) return "image";
+  if (mimeType.startsWith("video/") || ['mp4', 'webm', 'mov', 'avi'].includes(fileExtension)) return "video";
+  if (mimeType.startsWith("audio/") || ['mp3', 'wav', 'ogg'].includes(fileExtension)) return "audio";
   if (
-    ["application/pdf", "application/msword", "text/plain", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(mimeType)
+    ["application/pdf", "application/msword", "text/plain", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"].includes(mimeType) ||
+    ['pdf', 'doc', 'docx', 'txt', 'md'].includes(fileExtension)
   ) {
     return "document";
   }
@@ -113,12 +134,30 @@ const FileTypeIcon = ({ type }: { type: FileType }) => {
 };
 
 export function FileManager() {
-  const [files, setFiles] = useState<File[]>(initialFiles);
+  const [uploadingFiles, setUploadingFiles] = useState<File[]>([]);
   const [searchTerm, setSearchTerm] = useState("");
   const [sortConfig, setSortConfig] = useState<SortConfig>({ key: 'modified', direction: 'descending' });
   const [fileToDelete, setFileToDelete] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const { toast } = useToast();
+  const firestore = useFirestore();
+  const auth = useAuth();
+  const { user, isUserLoading } = useUser();
+
+  useEffect(() => {
+    if (!user && !isUserLoading) {
+      initiateAnonymousSignIn(auth);
+    }
+  }, [user, isUserLoading, auth]);
+
+  const filesCollectionRef = useMemoFirebase(() => user ? collection(firestore, `users/${user.uid}/files`) : null, [user, firestore]);
+  const { data: firestoreFiles, isLoading: filesLoading } = useCollection<File>(filesCollectionRef);
+
+  const files = useMemo(() => {
+    const combined = [...uploadingFiles, ...(firestoreFiles || [])];
+    const uniqueFiles = Array.from(new Map(combined.map(f => [f.id, f])).values());
+    return uniqueFiles.map(f => ({...f, type: getFileType(f.name)}));
+  }, [uploadingFiles, firestoreFiles]);
 
   const handleUploadClick = () => {
     fileInputRef.current?.click();
@@ -126,35 +165,71 @@ export function FileManager() {
 
   const handleUpload = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (!file) return;
+    if (!file || !user) return;
 
-    const fileType = getFileType(file.type);
+    const newFileId = crypto.randomUUID();
+    const storagePath = `users/${user.uid}/${newFileId}/${file.name}`;
+    const storage = getStorage();
+    const storageRef = ref(storage, storagePath);
+
+    const uploadTask = uploadBytesResumable(storageRef, file);
+
     const newFile: File = {
-      id: crypto.randomUUID(),
+      id: newFileId,
       name: file.name,
-      type: fileType,
+      type: getFileType(file.type || file.name),
       size: file.size,
       modified: new Date(),
+      storagePath,
       uploading: true,
       progress: 0,
     };
 
-    setFiles(prev => [newFile, ...prev]);
+    setUploadingFiles(prev => [newFile, ...prev]);
 
-    const interval = setInterval(() => {
-      setFiles(prev => prev.map(f => {
-        if (f.id === newFile.id) {
-          const newProgress = (f.progress ?? 0) + 10;
-          if (newProgress >= 100) {
-            clearInterval(interval);
-            return { ...f, uploading: false, progress: 100 };
+    uploadTask.on('state_changed',
+      (snapshot) => {
+        const progress = (snapshot.bytesTransferred / snapshot.totalBytes) * 100;
+        setUploadingFiles(prev => prev.map(f =>
+          f.id === newFileId ? { ...f, progress } : f
+        ));
+      },
+      (error) => {
+        console.error("Upload failed:", error);
+        toast({
+          variant: "destructive",
+          title: "Upload failed",
+          description: `Could not upload "${file.name}".`,
+        });
+        setUploadingFiles(prev => prev.filter(f => f.id !== newFileId));
+      },
+      () => {
+        getDownloadURL(uploadTask.snapshot.ref).then(() => {
+          const fileMetadata = {
+            id: newFileId,
+            userId: user.uid,
+            fileName: file.name,
+            fileSize: file.size,
+            contentType: file.type,
+            uploadDate: serverTimestamp(),
+            storagePath: storagePath,
+          };
+          
+          if(filesCollectionRef) {
+            const docRef = doc(filesCollectionRef, newFileId);
+            addDocumentNonBlocking(filesCollectionRef, fileMetadata);
           }
-          return { ...f, progress: newProgress };
-        }
-        return f;
-      }));
-    }, 150);
-    
+
+          setUploadingFiles(prev => prev.filter(f => f.id !== newFileId));
+
+          toast({
+            title: "Upload complete",
+            description: `"${file.name}" has been uploaded.`,
+          });
+        });
+      }
+    );
+
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -164,33 +239,56 @@ export function FileManager() {
     setFileToDelete(file);
   };
 
-  const confirmDelete = () => {
-    if (fileToDelete) {
-      setFiles(files.filter(f => f.id !== fileToDelete.id));
-      setFileToDelete(null);
-      toast({
-        title: "File deleted",
-        description: `"${fileToDelete.name}" has been successfully deleted.`,
-      });
+  const confirmDelete = async () => {
+    if (fileToDelete && user) {
+      const storage = getStorage();
+      const fileRef = ref(storage, fileToDelete.storagePath);
+      
+      try {
+        await deleteObject(fileRef);
+        const docRef = doc(firestore, `users/${user.uid}/files`, fileToDelete.id);
+        deleteDocumentNonBlocking(docRef);
+
+        setFileToDelete(null);
+        toast({
+          title: "File deleted",
+          description: `"${fileToDelete.name}" has been successfully deleted.`,
+        });
+      } catch (error) {
+        console.error("Delete failed:", error);
+        toast({
+          variant: "destructive",
+          title: "Deletion failed",
+          description: `Could not delete "${fileToDelete.name}".`,
+        });
+      }
     }
   };
 
-  const handleDownload = (file: File) => {
-    toast({
-      title: "Preparing download...",
-      description: `Your download for "${file.name}" will start shortly.`,
-    });
-    // Simulate file download
-    const blob = new Blob(["This is a dummy file for " + file.name], { type: "text/plain" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = file.name;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+  const handleDownload = async (file: File) => {
+    try {
+      const storage = getStorage();
+      const url = await getDownloadURL(ref(storage, file.storagePath));
+      
+      // This will open the file in a new tab, from where the user can download it.
+      // For direct download, a more complex setup with server-side help might be needed due to CORS.
+      window.open(url, '_blank');
+      
+      toast({
+        title: "Preparing download...",
+        description: `Your file "${file.name}" is opening in a new tab.`,
+      });
+
+    } catch (error) {
+        console.error("Download failed:", error);
+        toast({
+          variant: "destructive",
+          title: "Download failed",
+          description: `Could not download "${file.name}".`,
+        });
+    }
   };
+
 
   const requestSort = (key: keyof File) => {
     let direction: 'ascending' | 'descending' = 'ascending';
@@ -207,10 +305,17 @@ export function FileManager() {
     }
     if (sortConfig.key) {
       sortableFiles.sort((a, b) => {
-        if (a[sortConfig.key!] < b[sortConfig.key!]) {
+        const aVal = a[sortConfig.key!];
+        const bVal = b[sortConfig.key!];
+
+        // Handle Firestore Timestamps
+        const aComp = aVal?.toDate ? aVal.toDate() : aVal;
+        const bComp = bVal?.toDate ? bVal.toDate() : bVal;
+        
+        if (aComp < bComp) {
           return sortConfig.direction === 'ascending' ? -1 : 1;
         }
-        if (a[sortConfig.key!] > b[sortConfig.key!]) {
+        if (aComp > bComp) {
           return sortConfig.direction === 'ascending' ? 1 : -1;
         }
         return 0;
@@ -249,11 +354,11 @@ export function FileManager() {
               onChange={(e) => setSearchTerm(e.target.value)}
             />
           </div>
-          <Button onClick={handleUploadClick} className="bg-accent hover:bg-accent/90">
+          <Button onClick={handleUploadClick} className="bg-accent hover:bg-accent/90" disabled={!user || isUserLoading}>
             <UploadCloud className="mr-2 h-5 w-5" />
             Upload File
           </Button>
-          <input type="file" ref={fileInputRef} onChange={handleUpload} className="hidden" />
+          <input type="file" ref={fileInputRef} onChange={handleUpload} className="hidden" disabled={!user || isUserLoading}/>
         </div>
         <div className="rounded-md border">
           <Table>
@@ -266,7 +371,14 @@ export function FileManager() {
               </TableRow>
             </TableHeader>
             <TableBody>
-              {sortedAndFilteredFiles.length > 0 ? (
+              {(isUserLoading || filesLoading) && (
+                <TableRow>
+                  <TableCell colSpan={4} className="h-24 text-center">
+                    Loading files...
+                  </TableCell>
+                </TableRow>
+              )}
+              {!isUserLoading && !filesLoading && sortedAndFilteredFiles.length > 0 ? (
                 sortedAndFilteredFiles.map((file) => (
                   <TableRow key={file.id} className={cn(file.uploading && "opacity-50")}>
                     <TableCell className="font-medium">
@@ -283,7 +395,7 @@ export function FileManager() {
                       </div>
                     </TableCell>
                     <TableCell>{formatBytes(file.size)}</TableCell>
-                    <TableCell>{format(file.modified, "MMM d, yyyy 'at' h:mm a")}</TableCell>
+                    <TableCell>{file.modified?.toDate ? format(file.modified.toDate(), "MMM d, yyyy 'at' h:mm a") : 'Just now'}</TableCell>
                     <TableCell className="text-right">
                       <DropdownMenu>
                         <DropdownMenuTrigger asChild>
@@ -306,11 +418,13 @@ export function FileManager() {
                   </TableRow>
                 ))
               ) : (
-                <TableRow>
-                  <TableCell colSpan={4} className="h-24 text-center">
-                    No files found.
-                  </TableCell>
-                </TableRow>
+                !isUserLoading && !filesLoading && (
+                  <TableRow>
+                    <TableCell colSpan={4} className="h-24 text-center">
+                      No files found.
+                    </TableCell>
+                  </TableRow>
+                )
               )}
             </TableBody>
           </Table>
